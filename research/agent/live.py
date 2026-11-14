@@ -18,6 +18,9 @@ from research.orchestrator.faults import (
     fault_lock,
 )
 from research.service import ComposeApplication
+from research.service.mitigation import ComposeImageExecutor
+from research.observer.health import ComposeHealthOracle
+from research.orchestrator.tnr import TnrController
 from research.utils import ResearchConfig, append_event, create_run, write_json
 
 from .orchestrator import AgentOrchestrator
@@ -215,7 +218,11 @@ class LiveIncidentController:
         session: AgentSession | None = None,
     ) -> None:
         """Stop an active fault and preserve failure/recovery artifacts."""
-        if running is not None:
+        recovery_failed = bool(run_path and any(
+            '"status": "recovery_failed"' in result.read_text(encoding="utf-8")
+            for result in (run_path / "tnr").glob("*/result.json")
+        ))
+        if running is not None and not recovery_failed:
             try:
                 injector.stop(running)
             except Exception as cleanup_error:
@@ -311,6 +318,20 @@ class LiveIncidentController:
         self.orchestrator.incident_budget = IncidentBudget()
         with fault_lock():
             try:
+                if self.config.tnr_enabled:
+                    pending = TnrController(
+                        ComposeImageExecutor(application, self.config.research_root / "service" / "mitigation_images.yaml"),
+                        ComposeHealthOracle(self.config, application),
+                        self.config.experiment_runs,
+                        self.config.research_root / "agent" / "local" / "tnr-private",
+                        enabled=True,
+                    )
+                    for previous in self.config.experiment_runs.iterdir():
+                        if previous.is_dir():
+                            pending.run_dir = previous
+                            pending.recover()
+                            if pending.blocked:
+                                raise LiveIncidentError("TNR recovery requires operator attention")
                 self._emit("preflight_started", scenario_id=scenario.scenario_id)
                 application.validate()
                 states = application.validate_readiness()
@@ -371,9 +392,18 @@ class LiveIncidentController:
                         self._emit("stage_skipped", stage=stage, reason="rca_not_submitted")
                         continue
                     if stage == "mitigation":
-                        mitigation_actions = ComposeMitigationActions(
-                            application, scenario.target_service, injector, running
-                        )
+                        tnr = None
+                        if self.config.tnr_enabled and scenario.category == "code_level":
+                            tnr = TnrController(
+                                ComposeImageExecutor(application, self.config.research_root / "service" / "mitigation_images.yaml"),
+                                ComposeHealthOracle(self.config, application), run_path,
+                                self.config.research_root / "agent" / "local" / "tnr-private",
+                                enabled=True, max_attempts=self.config.tnr_max_attempts,
+                                max_commands=self.config.tnr_max_commands,
+                                action_seconds=self.config.tnr_action_seconds,
+                                recovery_seconds=self.config.tnr_recovery_seconds,
+                            )
+                        mitigation_actions = ComposeMitigationActions(tnr, injector, running)
                     self._emit("stage_started", stage=stage)
                     prior_context = (
                         _prior_stage_context(stage_records, self.config.aiops_live_cache_ttl_seconds)
@@ -400,7 +430,7 @@ class LiveIncidentController:
                         initial_observation=(
                             f"Step 1 of {max_steps}. Use the previous stage findings. "
                             + (
-                                "If restoration is justified, call restore_service now; verify afterward."
+                                "If evidence supports it, call replace_service_image with a catalog alias."
                                 if stage == "mitigation" else
                                 "Submit if they already support this task; request only missing evidence."
                             )
@@ -415,6 +445,10 @@ class LiveIncidentController:
                     )
                     stage_records[stage] = (current_task, current_session)
                     self._emit("stage_finished", stage=stage, submitted=current_session.submitted)
+                    if stage == "mitigation" and mitigation_actions is not None:
+                        if any(item.get("status") == "recovery_failed"
+                               for item in mitigation_actions.history):
+                            raise LiveIncidentError("TNR recovery failed; cleanup withheld")
                     if stage == "analysis" and current_session.submitted:
                         rca_solution = current_session.solution
                         rca_trace = _rca_handoff_trace(current_session)
@@ -477,9 +511,7 @@ class LiveIncidentController:
                         "stderr": injector_result.stderr,
                         "started_at": injection_start.isoformat(),
                         "ended_at": injection_end.isoformat(),
-                        "agent_stopped_fault": bool(
-                            mitigation_actions and mitigation_actions.fault_stopped
-                        ),
+                        "agent_stopped_fault": False,
                     },
                 )
                 incident = observer.capture(injection_start, injection_end)
@@ -511,8 +543,7 @@ class LiveIncidentController:
                 self._emit("recovery_observation_finished")
                 write_json(run_path / "cleanup-state.json", application.snapshot())
                 status = "completed" if (
-                    injector_result.returncode == 0 or
-                    mitigation_actions is not None and mitigation_actions.fault_stopped
+                    injector_result.returncode == 0
                 ) else "injector_failed"
                 write_json(
                     run_path / "result.json",

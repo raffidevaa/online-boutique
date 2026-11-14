@@ -1,0 +1,6 @@
+schema_version: 1
+services:
+  currencyservice:
+    baseline: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/currencyservice:v0.10.6
+  checkoutservice:
+    baseline: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/checkoutservice:v0.10.6

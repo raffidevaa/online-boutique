@@ -37,9 +37,8 @@ class LlmAgent:
         self.actions = actions
         action_text = "\n".join(f"- {name}: {description}" for name, description in actions.items())
         action_policy = (
-            "Use only the listed actions. The restore_service action is permitted only "
-            "for the active target service in this mitigation problem. "
-            if "restore_service" in actions else
+            "Use only the listed actions. Image aliases are controller-owned. "
+            if "replace_service_image" in actions else
             "Use only the listed read-only actions and submit when ready. "
         )
         system = (
@@ -149,9 +148,8 @@ class AgentOrchestrator:
             )
             if task.task_name == "mitigation":
                 instructions += (
-                    "\nThe fault may expire soon. If the prior RCA and recommendation "
-                    "justify restoring the identified service, make restore_service "
-                    "your first action. Verify afterward, then submit."
+                    "\nIf evidence supports a candidate image, use "
+                    "replace_service_image(service, image_alias), then submit."
                 )
         context = ProblemContext(
             problem_id=definition.problem_id,

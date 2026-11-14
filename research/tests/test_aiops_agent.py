@@ -52,7 +52,6 @@ class AioAgentTests(unittest.TestCase):
                 'submit(faulty_components=["productcatalogservice"])',
                 'submit({"system_level":"network","fault_type":"packet_loss","faulty_components":["productcatalogservice"]})',
                 'submit({"action_type":"manual_investigation","target_service":"unknown","rationale":"Collect evidence","evidence":["Incident telemetry"],"expected_effect":"Clarify cause","risk":"low","rollback_plan":"No change","requires_approval":True,"execution_allowed":False})',
-                'restore_service("productcatalogservice")',
                 'submit()',
             ])
             prompts = []
@@ -91,9 +90,9 @@ class AioAgentTests(unittest.TestCase):
             self.assertIn('"stage":"detection"', stage_prompts[1])
             self.assertIn('"solution":"Yes"', stage_prompts[1])
             self.assertIn('"stage":"localization"', stage_prompts[2])
-            self.assertIn('"stage":"remediation"', stage_prompts[-2])
+            self.assertIn('"stage":"remediation"', stage_prompts[-1])
             self.assertIn("Use the previous stage findings", prompts[1][1]["content"])
-            self.assertIn("call restore_service now", prompts[-2][1]["content"])
+            self.assertIn("replace_service_image", prompts[-1][1]["content"])
             self.assertNotIn("root_cause_service", stage_prompts[2])
             for name in ("detection-session.json", "localization-session.json", "agent-session.json", "remediation-session.json", "mitigation-session.json"):
                 self.assertTrue((run_path / name).is_file(), name)
@@ -139,68 +138,55 @@ class AioAgentTests(unittest.TestCase):
         config = ResearchConfig()
         orchestrator = AgentOrchestrator(config)
         orchestrator.register_agent(LlmAgent(FakeProvider('submit()')))
-        runtime = Mock()
-        runtime.get_service_state.return_value = SimpleNamespace(status="running")
-        actions = ComposeMitigationActions(runtime, "checkoutservice")
+        actions = ComposeMitigationActions()
         context, task, session = orchestrator.init_problem(
             "FI-RES-CPU-02-mitigation",
             start=datetime.now(UTC),
             end=None,
             mitigation_actions=actions,
         )
-        self.assertIn("restore_service", context.actions)
+        self.assertNotIn("replace_service_image", context.actions)
         result = asyncio.run(orchestrator.start_problem(
             task, session, max_steps=1, persist=False,
         ))
         self.assertTrue(result["submitted"])
         self.assertFalse(result["results"]["mitigation_success"])
 
-    def test_mitigation_task_executes_and_scores_only_active_target(self) -> None:
-        runtime = Mock()
-        runtime.get_service_state.return_value = SimpleNamespace(status="running")
-        operations = ComposeMitigationActions(runtime, "checkoutservice", Mock(), object())
+    def test_mitigation_task_uses_controller_result(self) -> None:
+        controller = Mock(enabled=True)
+        controller.execute.return_value.to_dict.return_value = {
+            "status": "committed", "mitigation_success": True,
+            "undo_verified": False, "fault_intervened": False,
+        }
+        operations = ComposeMitigationActions(controller)
         task = MitigationTask(Mock(), {}, operations)
-        self.assertIn("restore_service", task.get_available_actions())
-        with self.assertRaises(MitigationActionError):
-            task.perform_action("restore_service", "paymentservice")
-        task.perform_action("restore_service", "checkoutservice")
+        self.assertIn("replace_service_image", task.get_available_actions())
+        task.perform_action("replace_service_image", "checkoutservice", "baseline")
         submitted = task.perform_action("submit")
         self.assertTrue(submitted.submitted)
         self.assertTrue(task.eval(submitted.solution, [], 1.0)["mitigation_success"])
 
-    def test_mitigation_action_is_scoped_to_active_service(self) -> None:
-        runtime = Mock()
-        runtime.get_service_state.return_value = SimpleNamespace(status="running")
-        actions = ComposeMitigationActions(runtime, "checkoutservice")
+    def test_mitigation_is_disabled_without_controller(self) -> None:
+        actions = ComposeMitigationActions()
         with self.assertRaises(MitigationActionError):
-            actions.restore_service("paymentservice")
-        runtime.restore_service.assert_not_called()
-        self.assertIn("status=running", actions.restore_service("checkoutservice"))
-        runtime.restore_service.assert_called_once_with("checkoutservice")
-        self.assertEqual(len(actions.history), 1)
+            actions.replace_service_image("checkoutservice", "baseline")
+        self.assertFalse(actions.history)
 
-    def test_mitigation_stops_active_fault_before_recreating_target(self) -> None:
-        calls = []
-        runtime = Mock()
-        runtime.get_service_state.return_value = SimpleNamespace(status="running")
-        runtime.restore_service.side_effect = lambda service: calls.append("restore")
+    def test_mitigation_does_not_stop_injector(self) -> None:
+        controller = Mock(enabled=True)
+        controller.execute.return_value.to_dict.return_value = {"status": "committed"}
         fault = Mock()
-        fault.stop.side_effect = lambda running: calls.append("stop")
-        actions = ComposeMitigationActions(runtime, "checkoutservice", fault, object())
-        actions.restore_service("checkoutservice")
-        self.assertEqual(calls, ["stop", "restore"])
-        self.assertTrue(actions.fault_stopped)
-
-    def test_mitigation_does_not_claim_naturally_expired_fault(self) -> None:
-        runtime = Mock()
-        runtime.get_service_state.return_value = SimpleNamespace(status="running")
-        fault = Mock()
-        running = SimpleNamespace(process=Mock())
-        running.process.poll.return_value = 0
-        actions = ComposeMitigationActions(runtime, "checkoutservice", fault, running)
-        actions.restore_service("checkoutservice")
+        actions = ComposeMitigationActions(controller, fault, object())
+        actions.replace_service_image("checkoutservice", "baseline")
         fault.stop.assert_not_called()
-        self.assertFalse(actions.fault_stopped)
+
+    def test_mitigation_records_expired_image_fault(self) -> None:
+        controller = Mock(enabled=True)
+        controller.execute.return_value.to_dict.return_value = {"status": "aborted"}
+        running = SimpleNamespace(ended_at=datetime.now(UTC))
+        actions = ComposeMitigationActions(controller, Mock(), running)
+        actions.replace_service_image("checkoutservice", "baseline")
+        self.assertTrue(controller.execute.call_args.kwargs["fault_intervened"])
 
     def test_compose_workload_requires_allowlisted_running_generator(self) -> None:
         application = Mock()

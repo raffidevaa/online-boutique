@@ -327,8 +327,8 @@ class MitigationTask(BaseTask):
     ) -> None:
         super().__init__(evidence, expected)
         self.operations = operations
-        self.submission_running: bool | None = None
-        self.actions["restore_service"] = self.restore_service
+        if self.operations.enabled:
+            self.actions["replace_service_image"] = self.replace_service_image
         self.actions["submit"] = self.submit
 
     def get_task_description(self) -> str:
@@ -337,37 +337,38 @@ class MitigationTask(BaseTask):
     def get_instructions(self) -> str:
         return (
             "Use prior stage findings to decide whether restoration is justified. "
-            "Inspect only missing or stale telemetry, restore only the faulted service if justified, then submit(). "
-            "The restore_service action recreates the target container."
+            "Inspect evidence, choose a service and image alias if justified, then submit(). "
+            "Current image alias: baseline (currencyservice or checkoutservice). "
+            "A committed transaction is not automatically a successful mitigation."
         )
 
     def get_available_actions(self) -> dict[str, str]:
         actions = super().get_available_actions()
-        actions["restore_service"] = 'restore_service(service: str)'
+        if self.operations.enabled:
+            actions["replace_service_image"] = 'replace_service_image(service: str, image_alias: str)'
         actions["submit"] = "submit()"
         return actions
 
-    def restore_service(self, service: str) -> EnvironmentResponse:
-        return EnvironmentResponse(self.operations.restore_service(service))
+    def replace_service_image(self, service: str, image_alias: str) -> EnvironmentResponse:
+        return EnvironmentResponse(json.dumps(
+            self.operations.replace_service_image(service, image_alias), sort_keys=True
+        ))
 
     def submit(self) -> EnvironmentResponse:
-        state = self.operations.runtime.get_service_state(self.operations.target_service)
-        self.submission_running = state is not None and state.status == "running"
         return EnvironmentResponse("VALID_SUBMISSION", True, {"actions": self.operations.history})
 
     def eval(self, solution: Any, trace: list[Any], duration: float) -> dict[str, Any]:
         results = super().eval(solution, trace, duration)
-        recovered = self.submission_running is True
+        last = self.operations.history[-1] if self.operations.history else {}
         results.update({
             "task": self.task_name,
             "TTM": duration,
             "mitigation_executed": bool(self.operations.history),
-            "fault_stopped_by_agent": self.operations.fault_stopped,
-            "target_running_after_action": recovered,
-            "mitigation_success": (
-                recovered and bool(self.operations.history) and
-                self.operations.fault_stopped
-            ),
+            "agent_submitted": bool(solution),
+            "transaction_status": last.get("status"),
+            "undo_verified": last.get("undo_verified"),
+            "fault_intervened": last.get("fault_intervened", False),
+            "mitigation_success": last.get("mitigation_success", False),
         })
         return results
 

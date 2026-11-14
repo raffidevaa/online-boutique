@@ -91,6 +91,15 @@ class ResearchConfig:
     gui_host: str = "0.0.0.0"
     gui_port: int = 8000
     gui_auth_token: str = ""
+    tnr_enabled: bool = False
+    tnr_max_attempts: int = 2
+    tnr_max_commands: int = 30
+    tnr_action_seconds: float = 180.0
+    tnr_recovery_seconds: float = 120.0
+    tnr_oracle_window_seconds: float = 20.0
+    tnr_oracle_min_samples: int = 3
+    tnr_max_error_rate: float = 0.05
+    tnr_max_latency_ms: float = 5000.0
 
     @classmethod
     def from_environment(cls) -> "ResearchConfig":
@@ -149,4 +158,13 @@ class ResearchConfig:
             gui_host=env("RESEARCH_GUI_HOST", cls.gui_host),
             gui_port=int(env("RESEARCH_GUI_PORT", str(cls.gui_port))),
             gui_auth_token=env("RESEARCH_GUI_AUTH_TOKEN", cls.gui_auth_token),
+            tnr_enabled=env("TNR_ENABLED", "false").lower() == "true",
+            tnr_max_attempts=int(env("TNR_MAX_ATTEMPTS", "2")),
+            tnr_max_commands=int(env("TNR_MAX_COMMANDS", "30")),
+            tnr_action_seconds=float(env("TNR_ACTION_SECONDS", "180")),
+            tnr_recovery_seconds=float(env("TNR_RECOVERY_SECONDS", "120")),
+            tnr_oracle_window_seconds=float(env("TNR_ORACLE_WINDOW_SECONDS", "20")),
+            tnr_oracle_min_samples=int(env("TNR_ORACLE_MIN_SAMPLES", "3")),
+            tnr_max_error_rate=float(env("TNR_MAX_ERROR_RATE", "0.05")),
+            tnr_max_latency_ms=float(env("TNR_MAX_LATENCY_MS", "5000")),
         )
